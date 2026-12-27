@@ -1,0 +1,28 @@
+/res/
+
+# Local notes, design references, verification records and release outputs
+/private/
+/dist/
+/signing/
+*.apk
+*.aab
+*.idsig
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.lineage
+keystore.properties
+.env
+.env.*
+
+# Local Android, Gradle and Python state
+.gradle/
+.kotlin/
+.idea/
+*.iml
+local.properties
+build/
+__pycache__/
+*.py[cod]
+.venv/

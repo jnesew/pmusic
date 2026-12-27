@@ -1,0 +1,1 @@
+Play local music offline on Android 9 or newer. Browse albums with artwork and notes, save favorites, create playlists and adjust the five-band equalizer. Queues hold up to 200 tracks. This version installs separately from the early development app. Its saved lists do not transfer.
