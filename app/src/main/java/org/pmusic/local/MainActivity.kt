@@ -52,6 +52,8 @@ class MainActivity : Activity() {
     private var equalizerOrigin = 0
     private var notesExpanded = false
     private var albumRows: RecyclerView? = null
+    private var refreshSavedLists: (() -> Unit)? = null
+    private var favoriteIds = emptySet<String>()
     private var openPlaylistId: Long? = null
     private var openAlbum: AlbumKey? = null
     private var backRegistered = false
@@ -81,6 +83,7 @@ class MainActivity : Activity() {
     )
 
     private var libraryPlaybackViews: LibraryPlaybackViews? = null
+    private var refreshPlaybackScreen: () -> Unit = {}
     private var playerProgress: View? = null
     private var updateProgress: Runnable? = null
     private var wantedStart: List<Track>? = null
@@ -203,23 +206,34 @@ class MainActivity : Activity() {
     private fun update(snapshot: LibrarySnapshot, message: String?) = runOnUiThread {
         if (!isDestroyed) {
             if (message != null) Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-            if (!libraryReady || state != snapshot) {
-                val revisionChanged = state.artworkRevision != snapshot.artworkRevision
-                if (revisionChanged) artwork.invalidate()
-                libraryReady = true
-                state = snapshot
-                trackMetadata = snapshot.tracks.associateBy { it.id }
+            val previous = state
+            val catalogChanged = !libraryReady || !previous.sameCatalogAs(snapshot)
+            if (!catalogChanged && previous.favorites == snapshot.favorites &&
+                previous.playlists == snapshot.playlists) return@runOnUiThread
+            if (previous.artworkRevision != snapshot.artworkRevision) artwork.invalidate()
+            libraryReady = true
+            state = snapshot
+            if (catalogChanged) trackMetadata = snapshot.tracks.associateBy { it.id }
+            favoriteIds = snapshot.favorites.mapTo(hashSetOf()) { it.track.id }
+            if (catalogChanged) {
                 if (screen != EQUALIZER_SCREEN) render()
-            }
+            } else refreshSavedLists?.invoke()
         }
     }
 
-    private fun refreshPlaybackScreen() {
-        when (screen) {
-            0 -> refreshLibraryPlayback()
-            EQUALIZER_SCREEN -> Unit // Don't replace a slider while it is being dragged.
-            else -> render()
+    // The service assigns a fresh occurrence ID to every item in each new queue.
+    // Within an occurrence, transport and timeline events only affect the controls.
+    private fun bindPlaybackControls(update: () -> Unit) {
+        val controller = player
+        val occurrence = controller?.currentMediaItem?.mediaId
+        refreshPlaybackScreen = {
+            if (controller !== player || occurrence != player?.currentMediaItem?.mediaId) render()
+            else {
+                update()
+                updateProgress?.run()
+            }
         }
+        update()
     }
 
     private fun pickFolder() {
@@ -244,7 +258,7 @@ class MainActivity : Activity() {
                 events.contains(Player.EVENT_IS_PLAYING_CHANGED) ||
                 events.contains(Player.EVENT_PLAYER_ERROR)) {
                 refreshPlaybackScreen()
-            } else if (!player.isPlaying && events.contains(Player.EVENT_POSITION_DISCONTINUITY)) updateProgress?.run()
+            } else if (events.contains(Player.EVENT_POSITION_DISCONTINUITY)) updateProgress?.run()
         }
     }
 
@@ -300,6 +314,8 @@ class MainActivity : Activity() {
         rememberScroll()
         trackLayout = null
         albumRows = null
+        refreshSavedLists = null
+        refreshPlaybackScreen = {}
         albumListLayout = null
         libraryScroll = null
         libraryPlaybackViews = null
@@ -413,6 +429,7 @@ class MainActivity : Activity() {
         content.addView(mini, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
         content.addView(message)
         libraryPlaybackViews = LibraryPlaybackViews(mini, cover, texts, title, artist, transport, message)
+        refreshPlaybackScreen = ::refreshLibraryPlayback
         refreshLibraryPlayback()
     }
 
@@ -580,16 +597,24 @@ class MainActivity : Activity() {
         val body = scroll(content, 1f, remember = true)
         body.addView(playlistRow(FAVORITES_ID, "Favorites", state.favorites.size, "♥\uFE0E"))
         body.addView(View(this).apply { setBackgroundColor(muted) }, LinearLayout.LayoutParams(-1, dp(1)))
-        state.playlists.forEach { playlist ->
-            body.addView(playlistRow(playlist.id, playlist.name, playlist.tracks.size, "♫",
-                playlist.tracks.asSequence().filter { it.isAvailable }.take(8).map { it.track.id }.toList()))
-        }
+        fun entry(playlist: Playlist) = playlistRow(playlist.id, playlist.name, playlist.tracks.size, "♫",
+            playlist.tracks.asSequence().filter { it.isAvailable }.take(8).map { it.track.id }.toList())
+        var shown = state
+        shown.playlists.forEach { body.addView(entry(it)) }
         body.addView(control("New playlist") { promptPlaylistName() }.apply {
             background = rounded(Color.TRANSPARENT, outline = true)
         }, LinearLayout.LayoutParams(-2, -2).apply {
             gravity = Gravity.CENTER_HORIZONTAL
             topMargin = dp(16)
         })
+        refreshSavedLists = {
+            val updated = state.playlists
+            if (state.favorites == shown.favorites && updated.size == shown.playlists.size + 1 &&
+                updated.dropLast(1) == shown.playlists) {
+                body.addView(entry(updated.last()), body.childCount - 1)
+                shown = state
+            } else render()
+        }
     }
 
     private fun playlistRow(
@@ -619,12 +644,6 @@ class MainActivity : Activity() {
     }
 
     private fun renderSavedTracks(content: LinearLayout, saved: List<SavedTrack>, playlist: Playlist? = null) {
-        if (saved.isEmpty()) {
-            val message = if (playlist == null) "Tap the heart beside a track to add it here."
-                else "Add tracks from the Tracks tab."
-            scroll(content, 1f).addView(label(message, 16, muted))
-            return
-        }
         val playable = saved.filter { it.isAvailable }.mapTo(hashSetOf()) { it.track.id }
         renderTrackList(content, saved.map { trackMetadata[it.track.id] ?: it.track }, playable, playlist)
     }
@@ -677,12 +696,12 @@ class MainActivity : Activity() {
 
     // Only the row starts playback. The trailing buttons write playlist membership.
     private fun renderTrackList(
-        content: LinearLayout, tracks: List<Track>, playable: Set<String>? = null, playlist: Playlist? = null,
+        content: LinearLayout, initialTracks: List<Track>, playable: Set<String>? = null, playlist: Playlist? = null,
         album: Album? = null
     ) {
         val layout = LinearLayoutManager(this).also { trackLayout = it }
         listShowingPlaylist = playable != null || openAlbum != null
-        val favoriteIds = state.favorites.mapTo(hashSetOf()) { it.track.id }
+        var tracks = initialTracks
         val list = RecyclerView(this).apply {
             layoutManager = layout
             adapter = object : RecyclerView.Adapter<TrackHolder>() {
@@ -697,6 +716,7 @@ class MainActivity : Activity() {
 
                 override fun onViewAttachedToWindow(holder: TrackHolder) {
                     holder.number?.let(::updateNumber)
+                    holder.refreshFavorite?.invoke()
                 }
 
                 override fun onBindViewHolder(holder: TrackHolder, adapterPosition: Int) {
@@ -704,7 +724,6 @@ class MainActivity : Activity() {
                     val position = adapterPosition - firstTrack
                     val track = tracks[position]
                     val available = playable == null || track.id in playable
-                    val favorite = track.id in favoriteIds
                     holder.row.removeAllViews()
                     if (album != null) addAlbumTrack(holder, album, position)
                     else {
@@ -714,7 +733,9 @@ class MainActivity : Activity() {
                         addTrackRow(holder.row, track.title, detail, if (available) listOf(track.id) else emptyList())
                     }
                     holder.row.setOnClickListener(if (available) View.OnClickListener {
-                        val upcoming = tracks.subList(position, tracks.size)
+                        val index = holder.bindingAdapterPosition
+                        if (index == RecyclerView.NO_POSITION) return@OnClickListener
+                        val upcoming = tracks.subList(index - firstTrack, tracks.size)
                         startTracks(if (playable == null) upcoming else upcoming.filter { it.id in playable })
                     } else null)
                     holder.row.isClickable = available
@@ -724,39 +745,81 @@ class MainActivity : Activity() {
                             contentDescription = "Add ${track.title} to playlist"
                         })
                     }
-                    val removeFromPlaylist = !available && playlist != null
-                    val symbol = when {
-                        !available -> "Remove"
-                        favorite -> "♥\uFE0E"
-                        else -> "♡"
-                    }
-                    holder.row.addView(control(symbol) {
-                        if (removeFromPlaylist) {
-                            library.removePlaylistTrack(playlist.id, track.id, ::update)
-                        } else {
-                            library.setFavorite(track.id, !favorite, ::update)
-                        }
-                    }.apply {
-                        isSelected = favorite
-                        if (available) textSize = 24f
-                        contentDescription = when {
-                            removeFromPlaylist -> "Remove ${track.title} from ${playlist.name}"
-                            favorite -> "Remove ${track.title} from Favorites"
-                            else -> "Add ${track.title} to Favorites"
-                        }
-                    })
+                    holder.refreshFavorite = null
+                    if (!available) {
+                        holder.row.addView(control("Remove") {
+                            if (playlist != null) library.removePlaylistTrack(playlist.id, track.id, ::update)
+                            else library.setFavorite(track.id, false, ::update)
+                        }.apply {
+                            contentDescription = "Remove ${track.title} from ${playlist?.name ?: "Favorites"}"
+                        })
+                    } else addFavoriteButton(holder, track)
                 }
             }
         }
         content.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
         if (album != null) albumRows = list
+        val empty = if (playable != null) {
+            val message = if (playlist == null) "Tap the heart beside a track to add it here."
+                else "Add tracks from the Tracks tab."
+            scroll(content, 1f).apply { addView(label(message, 16, muted)) }.parent as ScrollView
+        } else null
+        fun updateEmptyState() {
+            list.visibility = if (tracks.isEmpty()) View.GONE else View.VISIBLE
+            empty?.visibility = if (tracks.isEmpty()) View.VISIBLE else View.GONE
+        }
+        updateEmptyState()
+        refreshSavedLists = refresh@{
+            if (playable != null) {
+                val saved = if (playlist == null) state.favorites
+                    else state.playlists.firstOrNull { it.id == playlist.id }?.tracks.orEmpty()
+                val updated = saved.map { trackMetadata[it.track.id] ?: it.track }
+                if (tracks != updated) {
+                    val removed = singleRemovalIndex(tracks, updated)
+                    if (removed == null) {
+                        render()
+                        return@refresh
+                    }
+                    tracks = updated
+                    list.adapter!!.notifyItemRemoved(removed)
+                    updateEmptyState()
+                    return@refresh
+                }
+            }
+            for (i in 0 until list.childCount) {
+                val holder = list.getChildViewHolder(list.getChildAt(i)) as TrackHolder
+                holder.refreshFavorite?.invoke()
+            }
+        }
         val position = if (listShowingPlaylist) playlistPosition else trackPosition
         val offset = if (listShowingPlaylist) playlistOffset else trackOffset
-        layout.scrollToPositionWithOffset(position.coerceAtMost(list.adapter!!.itemCount - 1), offset)
+        if (tracks.isNotEmpty()) {
+            layout.scrollToPositionWithOffset(position.coerceAtMost(list.adapter!!.itemCount - 1), offset)
+        }
+    }
+
+    private fun addFavoriteButton(holder: TrackHolder, track: Track) {
+        val heart = control("") {
+            if (holder.bindingAdapterPosition != RecyclerView.NO_POSITION) {
+                library.setFavorite(track.id, track.id !in favoriteIds, ::update)
+            }
+        }.apply { textSize = 24f }
+        fun refresh() {
+            val favorite = track.id in favoriteIds
+            if (heart.text.isNotEmpty() && heart.isSelected == favorite) return
+            heart.isSelected = favorite
+            heart.text = if (favorite) "♥\uFE0E" else "♡"
+            heart.contentDescription = if (favorite) "Remove ${track.title} from Favorites"
+                else "Add ${track.title} to Favorites"
+        }
+        refresh()
+        holder.refreshFavorite = ::refresh
+        holder.row.addView(heart)
     }
 
     private class TrackHolder(val row: LinearLayout) : RecyclerView.ViewHolder(row) {
         var number: AlbumNumber? = null
+        var refreshFavorite: (() -> Unit)? = null
     }
 
     private fun renderSettings(body: LinearLayout) {
@@ -970,12 +1033,13 @@ class MainActivity : Activity() {
             contentDescription = "Previous"
             textSize = 23f
         }, LinearLayout.LayoutParams(outer, outer).apply { marginEnd = spacing })
-        transport.addView(transportButton(26), LinearLayout.LayoutParams(dp(74), dp(74)))
-        transport.addView(control("⏭") { player?.seekToNextMediaItem() }.apply {
+        val play = transportButton(26)
+        transport.addView(play, LinearLayout.LayoutParams(dp(74), dp(74)))
+        val next = control("⏭") { player?.seekToNextMediaItem() }.apply {
             contentDescription = "Next"
             textSize = 23f
-            isEnabled = controller?.hasNextMediaItem() == true
-        }, LinearLayout.LayoutParams(outer, outer).apply { marginStart = spacing })
+        }
+        transport.addView(next, LinearLayout.LayoutParams(outer, outer).apply { marginStart = spacing })
         body.addView(transport)
         val actions = row().apply { setPadding(0, dp(15), 0, dp(12)) }
         actions.addView(control("Queue") { screen = 2; render() }, LinearLayout.LayoutParams(0, -2, 1f))
@@ -984,7 +1048,14 @@ class MainActivity : Activity() {
             actions.addView(control("Add to playlist") { pickPlaylist(track) }, LinearLayout.LayoutParams(0, -2, 1f))
         }
         body.addView(actions)
-        error?.let { body.addView(label(it, 14, accent)) }
+        val message = label("", 14, accent)
+        body.addView(message)
+        bindPlaybackControls {
+            updateTransportButton(play)
+            next.isEnabled = player?.hasNextMediaItem() == true
+            message.text = error.orEmpty()
+            message.visibility = if (error == null) View.GONE else View.VISIBLE
+        }
         // Account for actual text wrapping and window insets. Keep scrolling for very small windows.
         (body.parent as ScrollView).addOnLayoutChangeListener { viewport, _, _, _, _, _, _, _, _ ->
             val available = viewport.height - (body.height - art.height)
@@ -997,11 +1068,10 @@ class MainActivity : Activity() {
     }
 
     private fun addProgress(body: LinearLayout, controller: MediaController) {
-        val duration = controller.duration.takeIf { it in 1..604_800_000L } ?: 0L
+        var duration = 0L
         val seek = SeekBar(this).apply {
             contentDescription = "Playback position"
             max = 1000
-            isEnabled = duration > 0 && controller.isCurrentMediaItemSeekable
             progressTintList = ColorStateList.valueOf(accent)
             progressBackgroundTintList = ColorStateList.valueOf(muted)
             thumbTintList = ColorStateList.valueOf(accent)
@@ -1010,7 +1080,8 @@ class MainActivity : Activity() {
         val times = row()
         val elapsed = label("0:00", 13, muted)
         times.addView(elapsed, LinearLayout.LayoutParams(0, -2, 1f))
-        times.addView(label(if (duration > 0) formatDuration(duration) else "Unknown duration", 13, muted))
+        val total = label("Unknown duration", 13, muted)
+        times.addView(total)
         body.addView(times)
         var dragging = false
         fun seekTo(progress: Int) {
@@ -1027,17 +1098,25 @@ class MainActivity : Activity() {
         })
         val refresh = object : Runnable {
             override fun run() {
+                // Events and the timer share one pending tick, even across rapid toggles.
+                seek.removeCallbacks(this)
                 if (!dragging) {
+                    val length = controller.duration.takeIf { it in 1..604_800_000L } ?: 0L
+                    if (duration != length) {
+                        duration = length
+                        total.text = if (duration > 0) formatDuration(duration) else "Unknown duration"
+                    }
+                    seek.isEnabled = duration > 0 && controller.isCurrentMediaItemSeekable
                     val position = controller.currentPosition.coerceAtLeast(0)
                     elapsed.text = formatDuration(position)
-                    if (duration > 0) seek.progress = (position.coerceAtMost(duration) * seek.max / duration).toInt()
+                    seek.progress = playbackProgress(position, duration, seek.max)
                 }
                 if (controller.isPlaying) seek.postDelayed(this, 500)
             }
         }
         playerProgress = seek
         updateProgress = refresh
-        seek.post(refresh)
+        refresh.run()
     }
 
     private fun stopProgress() {
@@ -1051,13 +1130,18 @@ class MainActivity : Activity() {
         header.addView(backButton("Back to player"))
         header.addView(label("Queue", 24, bold = true))
         content.addView(header)
-        val controller = player ?: return
+        val controller = player
+        val status = label("", 14, accent)
+        bindPlaybackControls {
+            status.text = if (player?.isPlaying == true) "Playing" else "Current"
+        }
+        if (controller == null) return
         controller.currentMediaItem?.let { item ->
             content.addView(row().apply {
                 background = rounded(tint)
                 setPadding(dp(6), 0, dp(8), 0)
                 addTrackRow(this, item.mediaMetadata.title.toString(), queueDetails(item), trackIds(item))
-                addView(label(if (controller.isPlaying) "Playing" else "Current", 14, accent))
+                addView(status)
             })
         }
         content.addView(label("Up next", 21, bold = true).apply { setPadding(0, dp(16), 0, dp(8)) })
