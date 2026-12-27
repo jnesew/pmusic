@@ -26,7 +26,8 @@ See the [user guide](docs/USAGE.md) for missing tracks, folder access, artwork a
 
 ## Project
 
-[Build and test](docs/BUILDING.md) · [Release preparation](docs/RELEASING.md) · [Changelog](CHANGELOG.md)
+[Build and test](docs/BUILDING.md) · [Release preparation](docs/RELEASING.md) · [Changelog](CHANGELOG.md) ·
+[Contributing](CONTRIBUTING.md) · [PlainApps handbook](https://github.com/jnesew/plainapps_meta)
 
 The screenshots use a silent demo library with [public-domain artwork](docs/screenshots/README.md) from The Metropolitan Museum of Art.
 
